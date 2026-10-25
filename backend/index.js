@@ -1732,112 +1732,126 @@ async function handleMessageRevoke(after, before, context = {}) {
   }
 }
 
+function handleProviderQr(adapter, accountId, qr) {
+  const providerName = adapter.getProviderName();
+  console.log('📡 QR Received - Emitting to frontend...');
+  const state = getProviderState(providerName, accountId);
+  state.lastQR = qr;
+  state.lastDisconnectReason = null;
+  io.emit('qr', { qr, provider: providerName, accountId });
+}
+
+function handleProviderReady(adapter, accountId) {
+  const providerName = adapter.getProviderName();
+  console.log(`✅ Client is ready for provider: ${providerName}!`);
+  const state = getProviderState(providerName, accountId);
+  state.lastQR = null;
+  state.lastReadyAt = new Date().toISOString();
+  state.lastDisconnectReason = null;
+  io.emit('ready', { status: 'authenticated', provider: providerName, accountId });
+
+  // Start background sync (async queue, read-path safe)
+  enqueueSyncTask({
+    kind: 'chats',
+    provider: providerName,
+    accountId: accountId,
+    reason: 'provider_ready'
+  });
+  runStatusArchiveSweep('poll', { provider: providerName, accountId }).catch((error) => {
+    console.error('⚠️ Initial status archive sweep failed:', error.message);
+  });
+}
+
+function handleProviderAuthenticated(adapter) {
+  const providerName = adapter.getProviderName();
+  console.log(`AUTHENTICATED for provider: ${providerName}`);
+}
+
+function handleProviderAuthFailure(adapter, accountId, msg) {
+  const providerName = adapter.getProviderName();
+  console.error(`AUTHENTICATION FAILURE for provider: ${providerName}`, msg);
+  io.emit('auth_failure', { msg, provider: providerName, accountId });
+}
+
+function handleProviderDisconnected(adapter, accountId, reason) {
+  const providerName = adapter.getProviderName();
+  console.log(`Client was logged out for provider: ${providerName}`, reason);
+  const state = getProviderState(providerName, accountId);
+  state.lastDisconnectReason = String(reason || 'unknown');
+  io.emit('disconnected', { reason, provider: providerName, accountId });
+}
+
+async function handleProviderMessageCreate(adapter, accountId, msg) {
+  const providerName = adapter.getProviderName();
+  // Auto-ver estados (Stories) para que no aparezcan como pendientes en el teléfono
+  if (adapter.isStatusMessage(msg, { provider: providerName, accountId })) {
+    try {
+      // Marcamos el chat de estados como visto de forma directa y rápida
+      await adapter.markStatusRead({ provider: providerName, accountId });
+
+      const descriptor = adapter.extractStatusDescriptor(msg, { provider: providerName, accountId });
+      await archiveStatusFromDescriptor(descriptor, 'event', { provider: providerName, accountId });
+      console.log(`👁️ Status auto-visto [${descriptor.mediaType}] de: ${descriptor.statusOwnerId}`);
+    } catch (e) {
+      console.error('⚠️ Error al auto-ver status:', e.message);
+    }
+    return; // No procesamos los estados como mensajes normales en la UI
+  }
+
+  let chatId = adapter.getChatIdFromMessage(msg, { provider: providerName, accountId });
+
+  // Check if this message has associated AI metadata
+  let extraData = {};
+  if (adapter.extractMessageContext(msg, { provider: providerName, accountId }).fromMe) {
+    const bodyMatch = adapter.extractMessageContext(msg, { provider: providerName, accountId }).body.trim();
+    const matchKey = buildConversationKey(providerName, accountId, chatId) + ':' + bodyMatch;
+    const cachedMeta = aiMetadataCache.get(matchKey);
+    if (cachedMeta) {
+       extraData = {
+         originalText: cachedMeta.originalText,
+         correctedText: cachedMeta.correctedText,
+         sentText: cachedMeta.sentText
+       };
+       aiMetadataCache.delete(matchKey);
+    }
+  }
+
+  // Cache and Emit
+  const payload = await upsertMessage(
+    msg,
+    chatId,
+    extraData,
+    { provider: providerName, accountId }
+  );
+  if (payload) {
+    io.emit('new_message', { ...payload, provider: providerName, accountId });
+  }
+
+  // Also update chat timestamp/unread in cache
+  try {
+    const chat = await adapter.getChatByMessage(msg, { provider: providerName, accountId });
+    if (chat) {
+      await upsertChat(chat, 0, { provider: providerName, accountId });
+    }
+  } catch (err) {
+    console.error('⚠️ Failed to update chat on message_create:', err.message);
+  }
+}
+
 function bindProviderEvents(adapter, accountId) {
   const providerName = adapter.getProviderName();
 
-  adapter.on('qr', (qr) => {
-    console.log('📡 QR Received - Emitting to frontend...');
-    const state = getProviderState(providerName, accountId);
-    state.lastQR = qr;
-    state.lastDisconnectReason = null;
-    io.emit('qr', { qr, provider: providerName, accountId });
-  });
-
-  adapter.on('ready', () => {
-    console.log(`✅ Client is ready for provider: ${providerName}!`);
-    const state = getProviderState(providerName, accountId);
-    state.lastQR = null;
-    state.lastReadyAt = new Date().toISOString();
-    state.lastDisconnectReason = null;
-    io.emit('ready', { status: 'authenticated', provider: providerName, accountId });
-
-    // Start background sync (async queue, read-path safe)
-    enqueueSyncTask({
-      kind: 'chats',
-      provider: providerName,
-      accountId: accountId,
-      reason: 'provider_ready'
-    });
-    runStatusArchiveSweep('poll', { provider: providerName, accountId }).catch((error) => {
-      console.error('⚠️ Initial status archive sweep failed:', error.message);
-    });
-  });
-
-  adapter.on('authenticated', () => {
-    console.log(`AUTHENTICATED for provider: ${providerName}`);
-  });
-
-  adapter.on('auth_failure', msg => {
-    console.error(`AUTHENTICATION FAILURE for provider: ${providerName}`, msg);
-    io.emit('auth_failure', { msg, provider: providerName, accountId });
-  });
-
-  adapter.on('disconnected', (reason) => {
-    console.log(`Client was logged out for provider: ${providerName}`, reason);
-    const state = getProviderState(providerName, accountId);
-    state.lastDisconnectReason = String(reason || 'unknown');
-    io.emit('disconnected', { reason, provider: providerName, accountId });
-  });
+  adapter.on('qr', (qr) => handleProviderQr(adapter, accountId, qr));
+  adapter.on('ready', () => handleProviderReady(adapter, accountId));
+  adapter.on('authenticated', () => handleProviderAuthenticated(adapter));
+  adapter.on('auth_failure', (msg) => handleProviderAuthFailure(adapter, accountId, msg));
+  adapter.on('disconnected', (reason) => handleProviderDisconnected(adapter, accountId, reason));
 
   adapter.on('message_revoke_everyone', async (after, before) => handleMessageRevoke(after, before, { provider: providerName, accountId }));
   adapter.on('message_revoke_me', async (after, before) => handleMessageRevoke(after, before, { provider: providerName, accountId }));
 
   // Message handling (incoming and outgoing)
-  adapter.on('message_create', async (msg) => {
-    // Auto-ver estados (Stories) para que no aparezcan como pendientes en el teléfono
-    if (adapter.isStatusMessage(msg, { provider: providerName, accountId })) {
-      try {
-        // Marcamos el chat de estados como visto de forma directa y rápida
-        await adapter.markStatusRead({ provider: providerName, accountId });
-
-        const descriptor = adapter.extractStatusDescriptor(msg, { provider: providerName, accountId });
-        await archiveStatusFromDescriptor(descriptor, 'event', { provider: providerName, accountId });
-        console.log(`👁️ Status auto-visto [${descriptor.mediaType}] de: ${descriptor.statusOwnerId}`);
-      } catch (e) {
-        console.error('⚠️ Error al auto-ver status:', e.message);
-      }
-      return; // No procesamos los estados como mensajes normales en la UI
-    }
-
-    let chatId = adapter.getChatIdFromMessage(msg, { provider: providerName, accountId });
-
-    // Check if this message has associated AI metadata
-    let extraData = {};
-    if (adapter.extractMessageContext(msg, { provider: providerName, accountId }).fromMe) {
-      const bodyMatch = adapter.extractMessageContext(msg, { provider: providerName, accountId }).body.trim();
-      const matchKey = buildConversationKey(providerName, accountId, chatId) + ':' + bodyMatch;
-      const cachedMeta = aiMetadataCache.get(matchKey);
-      if (cachedMeta) {
-         extraData = {
-           originalText: cachedMeta.originalText,
-           correctedText: cachedMeta.correctedText,
-           sentText: cachedMeta.sentText
-         };
-         aiMetadataCache.delete(matchKey);
-      }
-    }
-
-    // Cache and Emit
-    const payload = await upsertMessage(
-      msg,
-      chatId,
-      extraData,
-      { provider: providerName, accountId }
-    );
-    if (payload) {
-      io.emit('new_message', { ...payload, provider: providerName, accountId });
-    }
-
-    // Also update chat timestamp/unread in cache
-    try {
-      const chat = await adapter.getChatByMessage(msg, { provider: providerName, accountId });
-      if (chat) {
-        await upsertChat(chat, 0, { provider: providerName, accountId });
-      }
-    } catch (err) {
-      console.error('⚠️ Failed to update chat on message_create:', err.message);
-    }
-  });
+  adapter.on('message_create', async (msg) => handleProviderMessageCreate(adapter, accountId, msg));
 }
 
 // Bind events and initialize all registered providers
